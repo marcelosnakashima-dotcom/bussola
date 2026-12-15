@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   normalizeBrPhone, phoneVariants, safeEqual, parseDateBR, parseAmountBR, parseExpenseText, suggestCategory,
-  validateDraft, classifyReply, parseLinkCode, formatConfirmation, isRateLimited, parseZapiPayload,
-  isAllowedMediaUrl, type Draft,
+  validateDraft, classifyReply, parseLinkCode, formatConfirmation, isRateLimited, parseUazapiPayload,
+  normalizeBaseUrl, decodeBase64Limited, payloadShape, type Draft,
 } from './whatsapp-core'
 
 // Dados 100% sintéticos.
@@ -171,45 +171,80 @@ describe('limite de uso', () => {
   })
 })
 
-describe('payload da Z-API', () => {
-  const base = { type: 'ReceivedCallback', instanceId: 'INST', messageId: 'M1', phone: '5511912345678', fromMe: false, isGroup: false }
+describe('payload da UAZAPI', () => {
+  const msg = (extra: Record<string, unknown> = {}) => ({
+    EventType: 'messages', token: 'TOK',
+    message: { chatid: '5511912345678@s.whatsapp.net', messageid: 'M1', id: '5511900000000:M1', fromMe: false, isGroup: false, messageType: 'Conversation', text: 'mercado 85', ...extra },
+  })
   it('texto', () => {
-    expect(parseZapiPayload({ ...base, text: { message: 'mercado 85' } })).toMatchObject({ kind: 'text', text: 'mercado 85', messageId: 'M1', phone: '5511912345678' })
+    expect(parseUazapiPayload(msg())).toMatchObject({ kind: 'text', text: 'mercado 85', messageId: 'M1', phone: '5511912345678', instanceToken: 'TOK' })
+    expect(parseUazapiPayload(msg({ messageType: 'ExtendedTextMessage' }))).toMatchObject({ kind: 'text' })
   })
-  it('imagem e áudio', () => {
-    expect(parseZapiPayload({ ...base, image: { imageUrl: 'https://x/y.jpg', mimeType: 'image/jpeg', caption: 'cupom' } })).toMatchObject({ kind: 'image', mediaUrl: 'https://x/y.jpg', text: 'cupom' })
-    expect(parseZapiPayload({ ...base, audio: { audioUrl: 'https://x/y.ogg', mimeType: 'audio/ogg', seconds: 7 } })).toMatchObject({ kind: 'audio', audioSeconds: 7 })
+  it('imagem (legenda em text) e áudio, com os dois ids candidatos para baixar a mídia', () => {
+    expect(parseUazapiPayload(msg({ messageType: 'ImageMessage', text: 'cupom' }))).toMatchObject({ kind: 'image', text: 'cupom', mediaIds: ['M1', '5511900000000:M1'] })
+    expect(parseUazapiPayload(msg({ messageType: 'ImageMessage', text: undefined }))).toMatchObject({ kind: 'image', text: null })
+    expect(parseUazapiPayload(msg({ messageType: 'AudioMessage', text: undefined, content: { seconds: 7 } }))).toMatchObject({ kind: 'audio', audioSeconds: 7 })
+    expect(parseUazapiPayload(msg({ messageType: 'AudioMessage', text: undefined }))).toMatchObject({ kind: 'audio', audioSeconds: null })
   })
-  it('ignora mensagem própria, grupo, status, edição e tipos que não são recebimento', () => {
-    const t = { text: { message: 'x' } }
-    expect(parseZapiPayload({ ...base, ...t, fromMe: true })).toEqual({ skip: 'mensagem_propria' })
-    expect(parseZapiPayload({ ...base, ...t, isGroup: true })).toEqual({ skip: 'grupo_ou_lista' })
-    expect(parseZapiPayload({ ...base, ...t, isStatusReply: true })).toEqual({ skip: 'evento_ignorado' })
-    expect(parseZapiPayload({ ...base, ...t, isEdit: true })).toEqual({ skip: 'evento_ignorado' })
-    expect(parseZapiPayload({ ...base, ...t, type: 'MessageStatusCallback' })).toEqual({ skip: 'tipo_nao_suportado' })
+  it('usa sender_pn quando o chat vem como @lid', () => {
+    expect(parseUazapiPayload(msg({ chatid: '123456789@lid', sender_pn: '5511912345678@s.whatsapp.net' }))).toMatchObject({ phone: '5511912345678' })
+    expect(parseUazapiPayload(msg({ chatid: '123456789@lid' }))).toEqual({ skip: 'sem_id_ou_telefone' })
+  })
+  it('acha o telefone em sender ou no objeto chat quando chatid é @lid', () => {
+    expect(parseUazapiPayload(msg({ chatid: '123@lid', sender: '5511912345678@s.whatsapp.net' }))).toMatchObject({ phone: '5511912345678' })
+    expect(parseUazapiPayload({ ...msg({ chatid: '123@lid' }), chat: { phone: '+55 11 91234-5678' } })).toMatchObject({ phone: '5511912345678' })
+    expect(parseUazapiPayload({ ...msg({ chatid: '123@lid' }), chat: { phone: 'abc' } })).toEqual({ skip: 'sem_id_ou_telefone' })
+  })
+  it('payloadShape devolve só estrutura, sem conteúdo nem números', () => {
+    const j = JSON.stringify(payloadShape(msg({ text: 'segredo 123', chatid: '5511912345678@s.whatsapp.net' })))
+    expect(j).not.toContain('segredo')
+    expect(j).not.toContain('5511912345678')
+    expect(payloadShape(msg({ chatid: '99@lid' }))).toMatchObject({ evento: 'messages', tipo: 'Conversation', chatid: 'lid' })
+    expect(payloadShape(null)).toMatchObject({ evento: null, chatid: null })
+  })
+  it('ignora mensagem própria, enviada pela API, grupo e eventos que não são mensagem', () => {
+    expect(parseUazapiPayload(msg({ fromMe: true }))).toEqual({ skip: 'mensagem_propria' })
+    expect(parseUazapiPayload(msg({ wasSentByApi: true }))).toEqual({ skip: 'mensagem_propria' })
+    expect(parseUazapiPayload(msg({ isGroup: true }))).toEqual({ skip: 'grupo_ou_lista' })
+    expect(parseUazapiPayload(msg({ chatid: '1203630000@g.us' }))).toEqual({ skip: 'grupo_ou_lista' })
+    expect(parseUazapiPayload({ ...msg(), EventType: 'messages_update' })).toEqual({ skip: 'tipo_nao_suportado' })
+    expect(parseUazapiPayload({ ...msg(), EventType: 'connection' })).toEqual({ skip: 'tipo_nao_suportado' })
   })
   it('sem id, sem telefone ou sem conteúdo suportado', () => {
-    expect(parseZapiPayload({ ...base, messageId: '' })).toEqual({ skip: 'sem_id_ou_telefone' })
-    expect(parseZapiPayload({ ...base })).toEqual({ skip: 'sem_conteudo_suportado' })
-    expect(parseZapiPayload(null)).toEqual({ skip: 'tipo_nao_suportado' })
-    expect(parseZapiPayload('texto')).toEqual({ skip: 'tipo_nao_suportado' })
+    expect(parseUazapiPayload(msg({ messageid: '' }))).toEqual({ skip: 'sem_id_ou_telefone' })
+    expect(parseUazapiPayload(msg({ messageType: 'StickerMessage' }))).toEqual({ skip: 'sem_conteudo_suportado' })
+    expect(parseUazapiPayload({ EventType: 'messages' })).toEqual({ skip: 'sem_id_ou_telefone' })
+    expect(parseUazapiPayload(null)).toEqual({ skip: 'tipo_nao_suportado' })
+    expect(parseUazapiPayload('texto')).toEqual({ skip: 'tipo_nao_suportado' })
+  })
+  it('sem token na raiz, instanceToken fica nulo (o webhook recusa antes de chegar aqui)', () => {
+    expect(parseUazapiPayload({ ...msg(), token: undefined })).toMatchObject({ instanceToken: null })
   })
 })
 
-describe('URL de mídia (anti-SSRF)', () => {
-  const hosts = ['backblazeb2.com', 'z-api.io']
-  it('aceita HTTPS em host permitido e subdomínios', () => {
-    expect(isAllowedMediaUrl('https://f004.backblazeb2.com/file/a.jpg', hosts)).toBe(true)
-    expect(isAllowedMediaUrl('https://z-api.io/a.ogg', hosts)).toBe(true)
+describe('endereço do servidor da UAZAPI', () => {
+  it('aceita HTTPS e remove a barra final', () => {
+    expect(normalizeBaseUrl('https://meu.uazapi.com/')).toBe('https://meu.uazapi.com')
+    expect(normalizeBaseUrl(' https://meu.uazapi.com ')).toBe('https://meu.uazapi.com')
   })
-  it('recusa http, hosts de fora, IP, localhost, credenciais e domínio que só termina parecido', () => {
-    expect(isAllowedMediaUrl('http://f004.backblazeb2.com/a.jpg', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://evil.com/a.jpg', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://169.254.169.254/latest', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://localhost/a', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://user:pw@z-api.io/a', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://notz-api.io/a', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('lixo', hosts)).toBe(false)
-    expect(isAllowedMediaUrl('https://z-api.io/a', [])).toBe(false) // sem lista configurada, nada passa
+  it('recusa http, IP, localhost, credenciais, query e lixo', () => {
+    for (const u of ['http://meu.uazapi.com', 'https://169.254.169.254', 'https://localhost', 'https://u:p@meu.uazapi.com', 'https://meu.uazapi.com?x=1', '', 'lixo']) {
+      expect(normalizeBaseUrl(u)).toBeNull()
+    }
+  })
+})
+
+describe('mídia em base64', () => {
+  const b64 = (s: string) => btoa(s)
+  it('decodifica, com ou sem prefixo data:', () => {
+    expect(Array.from(decodeBase64Limited(b64('abc'), 100)!)).toEqual([97, 98, 99])
+    expect(Array.from(decodeBase64Limited('data:image/png;base64,' + b64('abc'), 100)!)).toEqual([97, 98, 99])
+  })
+  it('recusa acima do limite, base64 inválido e tipos errados', () => {
+    expect(decodeBase64Limited(b64('x'.repeat(200)), 100)).toBeNull()
+    expect(decodeBase64Limited('###', 100)).toBeNull()
+    expect(decodeBase64Limited('', 100)).toBeNull()
+    expect(decodeBase64Limited(null, 100)).toBeNull()
+    expect(decodeBase64Limited(123, 100)).toBeNull()
   })
 })

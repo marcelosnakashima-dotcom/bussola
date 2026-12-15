@@ -235,59 +235,120 @@ export function isRateLimited(timestampsMs: number[], nowMs: number, max = 30, w
   return timestampsMs.filter(t => nowMs - t < windowMs).length >= max
 }
 
-// ─── Payload da Z-API (ReceivedCallback) ─────────────────────────────────────
-// Formato conforme a documentação da Z-API. CONFIRMAR com um payload real do seu
-// número (registrando só as chaves, nunca o conteúdo) antes de ligar em produção.
+// ─── Payload da UAZAPI (evento "messages") ──────────────────────────────────
+// Formato conforme docs.uazapi.com (referência "webhooks/messages"). Os exemplos oficiais cobrem
+// texto; imagem e áudio seguem os nomes de campo documentados, mas CONFIRMAR com um payload real
+// (registrando só as chaves, nunca o conteúdo) antes de ligar em produção.
 export type Inbound =
   | { skip: string }
   | {
       skip?: undefined
       messageId: string
-      phone: string // como veio, só dígitos
-      instanceId: string | null
+      phone: string // só dígitos
+      instanceToken: string | null // `token` da raiz do payload (token da instância)
       kind: 'text' | 'audio' | 'image'
       text: string | null
-      mediaUrl: string | null
-      mimeType: string | null
+      mediaIds: string[] // candidatos de id para /message/download, em ordem de tentativa
       audioSeconds: number | null
     }
 
-export function parseZapiPayload(body: unknown): Inbound {
+const TIPOS_TEXTO = new Set(['conversation', 'extendedtextmessage', 'text'])
+const TIPOS_IMAGEM = new Set(['imagemessage', 'image'])
+const TIPOS_AUDIO = new Set(['audiomessage', 'audio', 'ptt'])
+
+// "5511999999999@s.whatsapp.net" -> "5511999999999" (grupos, listas e @lid não servem)
+function phoneFromJid(jid: unknown): string {
+  if (typeof jid !== 'string') return ''
+  const m = /^(\d{8,15})(?::\d+)?@s\.whatsapp\.net$/.exec(jid.trim())
+  return m ? m[1] : ''
+}
+
+// O objeto `chat` do payload pode trazer o telefone formatado ("+55 11 91234-5678")
+function phoneFromChat(chat: unknown): string {
+  const raw = chat && typeof chat === 'object' ? (chat as Record<string, unknown>).phone : null
+  if (typeof raw !== 'string') return ''
+  const d = raw.replace(/\D/g, '')
+  return d.length >= 10 && d.length <= 15 ? d : ''
+}
+
+// Só a ESTRUTURA do payload, para diagnóstico de descartes. Nunca inclui texto, nomes ou números.
+export function payloadShape(body: unknown): Record<string, unknown> {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, any>
-  if (b.type !== 'ReceivedCallback') return { skip: 'tipo_nao_suportado' }
-  if (b.fromMe === true || b.fromApi === true) return { skip: 'mensagem_propria' }
-  if (b.isGroup === true || b.isNewsletter === true || b.broadcast === true) return { skip: 'grupo_ou_lista' }
-  if (b.isStatusReply === true || b.isEdit === true || b.waitingMessage === true) return { skip: 'evento_ignorado' }
-  const messageId = typeof b.messageId === 'string' ? b.messageId : ''
-  const phone = typeof b.phone === 'string' ? b.phone.replace(/\D/g, '') : ''
+  const m = b.message && typeof b.message === 'object' ? b.message : {}
+  const dominio = (v: unknown) => (typeof v === 'string' && v.includes('@') ? v.split('@')[1] : typeof v === 'string' ? 'sem_@' : null)
+  return {
+    evento: typeof b.EventType === 'string' ? b.EventType : null,
+    tipo: typeof m.messageType === 'string' ? m.messageType : null,
+    chatid: dominio(m.chatid),
+    sender: dominio(m.sender),
+    sender_pn: dominio(m.sender_pn),
+    tem_chat_phone: typeof b.chat?.phone === 'string',
+    fromMe: m.fromMe ?? null,
+    isGroup: m.isGroup ?? null,
+    wasSentByApi: m.wasSentByApi ?? null,
+    chaves_message: Object.keys(m).slice(0, 40),
+  }
+}
+
+export function parseUazapiPayload(body: unknown): Inbound {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, any>
+  if (String(b.EventType ?? '').toLowerCase() !== 'messages') return { skip: 'tipo_nao_suportado' }
+  const m = b.message
+  if (!m || typeof m !== 'object') return { skip: 'sem_id_ou_telefone' }
+  if (m.fromMe === true || m.wasSentByApi === true) return { skip: 'mensagem_propria' }
+  if (m.isGroup === true || (typeof m.chatid === 'string' && /@(g\.us|newsletter|broadcast)$/.test(m.chatid))) {
+    return { skip: 'grupo_ou_lista' }
+  }
+  const messageId = typeof m.messageid === 'string' ? m.messageid : ''
+  const phone = phoneFromJid(m.chatid) || phoneFromJid(m.sender_pn) || phoneFromJid(m.sender) || phoneFromChat(b.chat)
   if (!messageId || !phone) return { skip: 'sem_id_ou_telefone' }
-  const base = { messageId, phone, instanceId: typeof b.instanceId === 'string' ? b.instanceId : null }
-  if (b.text && typeof b.text.message === 'string') {
-    return { ...base, kind: 'text', text: b.text.message, mediaUrl: null, mimeType: null, audioSeconds: null }
-  }
-  if (b.image && typeof b.image.imageUrl === 'string') {
-    return { ...base, kind: 'image', text: typeof b.image.caption === 'string' ? b.image.caption : null, mediaUrl: b.image.imageUrl, mimeType: b.image.mimeType ?? null, audioSeconds: null }
-  }
-  if (b.audio && typeof b.audio.audioUrl === 'string') {
-    return { ...base, kind: 'audio', text: null, mediaUrl: b.audio.audioUrl, mimeType: b.audio.mimeType ?? null, audioSeconds: Number.isFinite(b.audio.seconds) ? b.audio.seconds : null }
+  const tipo = String(m.messageType ?? '').toLowerCase()
+  const mediaIds = [messageId, typeof m.id === 'string' ? m.id : ''].filter((x, i, a) => x && a.indexOf(x) === i)
+  const base = { messageId, phone, instanceToken: typeof b.token === 'string' ? b.token : null, mediaIds }
+  const texto = typeof m.text === 'string' ? m.text : null
+  if (TIPOS_TEXTO.has(tipo) && texto !== null) return { ...base, kind: 'text', text: texto, audioSeconds: null }
+  if (TIPOS_IMAGEM.has(tipo)) return { ...base, kind: 'image', text: texto, audioSeconds: null }
+  if (TIPOS_AUDIO.has(tipo)) {
+    const s = Number(m.content?.seconds)
+    return { ...base, kind: 'audio', text: null, audioSeconds: Number.isFinite(s) ? s : null }
   }
   return { skip: 'sem_conteudo_suportado' }
 }
 
-// ─── Mídia: só HTTPS e hosts permitidos (evita SSRF), com limites de tamanho ─────────
+// ─── Servidor e mídia ──────────────────────────────────────────────────────
+// A UAZAPI entrega a mídia em base64 pela própria API (POST /message/download), então não
+// buscamos URL nenhuma e não há risco de SSRF por conteúdo da mensagem. O endereço do servidor
+// vem de configuração nossa; mesmo assim só aceitamos HTTPS, sem credenciais e sem IP/localhost.
+export function normalizeBaseUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim())
+    if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return null
+    const host = u.hostname.toLowerCase()
+    if (/^(localhost|.*\.local|.*\.internal)$/.test(host) || /^[\d.]+$/.test(host) || host.includes(':')) return null
+    return u.origin + u.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 export const MAX_AUDIO_BYTES = 10 * 1024 * 1024
 export const MAX_AUDIO_SECONDS = 60
-export function isAllowedMediaUrl(url: string, allowedHosts: string[]): boolean {
-  try {
-    const u = new URL(url)
-    if (u.protocol !== 'https:' || u.username || u.password) return false
-    const host = u.hostname.toLowerCase()
-    if (/^(localhost|.*\.local|.*\.internal)$/.test(host) || /^[\d.]+$/.test(host) || host.includes(':')) return false
-    return allowedHosts.some(h => host === h.toLowerCase() || host.endsWith('.' + h.toLowerCase()))
-  } catch {
-    return false
-  }
-}
 export const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
 export const AUDIO_TYPES = new Set(['audio/ogg', 'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/wav', 'audio/x-wav', 'audio/aac'])
+
+// base64 (com ou sem prefixo data:) -> bytes, recusando o que passa do limite ANTES de decodificar
+export function decodeBase64Limited(b64: unknown, maxBytes: number): Uint8Array<ArrayBuffer> | null {
+  if (typeof b64 !== 'string') return null
+  const limpo = b64.replace(/^data:[^,]*,/, '').replace(/\s+/g, '')
+  if (!limpo || limpo.length > Math.ceil((maxBytes * 4) / 3) + 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(limpo)) return null
+  try {
+    const bin = atob(limpo)
+    if (bin.length > maxBytes) return null
+    const out = new Uint8Array(new ArrayBuffer(bin.length))
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  } catch {
+    return null
+  }
+}
