@@ -1,4 +1,4 @@
-# Gastos pelo WhatsApp (Z-API)
+# Gastos pelo WhatsApp (UAZAPI)
 
 O cliente manda uma mensagem para o WhatsApp da Arsen — texto (`mercado 85,90`), áudio ou foto de cupom —, o app
 responde com o que entendeu e **só grava depois do "sim"**. Funciona apenas para números vinculados a uma conta.
@@ -23,26 +23,28 @@ responde com o que entendeu e **só grava depois do "sim"**. Funciona apenas par
 ## Arquivos
 
 - `supabase/functions/_shared/whatsapp-core.ts` — regras puras (telefone, valor, data, categoria, validação, respostas,
-  formato da Z-API, anti-SSRF). Testes em `whatsapp-core.test.ts` (`npm test`).
-- `supabase/functions/whatsapp-webhook/index.ts` — recebe o evento da Z-API, aplica as regras, responde.
+  formato do payload da UAZAPI, endereço do servidor, mídia em base64). Testes em `whatsapp-core.test.ts` (`npm test`).
+- `supabase/functions/whatsapp-webhook/index.ts` — recebe o evento da UAZAPI, aplica as regras, responde.
 - `supabase/migrations/20261120120000_whatsapp_gastos.sql` — vínculos, mensagens (idempotência), rascunhos e RPCs.
 - `src/components/WhatsAppCard.tsx` — tela de vínculo no Perfil.
 
 ## Segurança e privacidade
 
-- **Webhook autenticado** por segredo (`?token=` ou cabeçalho `x-webhook-token`, comparação em tempo constante) e pelo
-  `instanceId` da sua instância. Sem segredo válido: 401.
-- **Idempotência:** cada `messageId` é processado uma vez (a Z-API pode reenviar).
+- **Webhook autenticado** pelo token da instância: a UAZAPI não permite cabeçalho nem segredo próprio, mas envia o `token`
+  da instância na raiz de cada payload. A função compara com `UAZAPI_TOKEN` em tempo constante; sem ele igual: 401. Opcional:
+  se `WHATSAPP_WEBHOOK_SECRET` existir, a URL também precisa de `?token=<segredo>` (só use se a UAZAPI preservar a query).
+- **Idempotência:** cada `messageId` é processado uma vez (a UAZAPI pode reenviar).
 - **Limite:** 30 mensagens por número por hora. Números não vinculados recebem no máximo um aviso por dia.
 - **Isolamento:** RPCs com escopo explícito; tabelas do WhatsApp sem acesso pelo app (RLS sem policy); funções do
   webhook só para `service_role`. O hash do código de vínculo nunca sai do banco.
-- **Mídia:** só HTTPS, só hosts listados em `ZAPI_MEDIA_HOSTS`, sem redirecionamento, tipo e tamanho limitados
-  (foto 5 MB; áudio 10 MB e 60 s).
+- **Mídia:** a UAZAPI entrega o arquivo em base64 pela própria API (`POST /message/download`); a função **não segue URL
+  nenhuma** vinda da mensagem (sem SSRF). O endereço do servidor só vem de `UAZAPI_BASE_URL` (HTTPS, sem IP/localhost).
+  Tipo e tamanho limitados (foto 5 MB; áudio 10 MB e 60 s), e a resposta é lida com teto de tamanho.
 - **Conteúdo não é guardado** nem vai para log (só id, tipo e situação; telefone mascarado).
 - **IA:** a mensagem é tratada como dado; a resposta da IA só preenche campos validados (valor, data, categoria da lista).
 - **Terceiros:** texto e fotos vão para a Anthropic; áudios iriam para a OpenAI. Isso precisa constar no aviso de
   privacidade antes de ligar o áudio.
-- **Z-API é não oficial** (WhatsApp Web): há risco de bloqueio do número. Use um número dedicado à Arsen, não o pessoal.
+- **UAZAPI é não oficial** (WhatsApp Web): há risco de bloqueio do número. Use um número dedicado à Arsen, não o pessoal.
 
 ## Publicação (ordem obrigatória)
 
@@ -58,16 +60,16 @@ from pg_proc where proname like 'whatsapp_%' order by 1;
 -- anon = false em todas; app = true só em iniciar_vinculo, meu_vinculo e revogar
 ```
 
-3. **Secrets** da função (Supabase → Edge Functions → Secrets, ou `npx supabase@latest secrets set ...` no seu terminal):
-   - `WHATSAPP_WEBHOOK_SECRET` — aleatório, 32+ caracteres (ex.: `openssl rand -hex 32`).
-   - `ZAPI_INSTANCE_ID`, `ZAPI_TOKEN`, `ZAPI_CLIENT_TOKEN` — do painel da Z-API.
-   - `ZAPI_MEDIA_HOSTS` — hosts de onde a Z-API entrega mídia. Confirme olhando a URL de uma imagem recebida no seu
-     número (ex.: `backblazeb2.com`). Vazio = foto e áudio desligados (texto funciona).
+3. **Secrets** da função (Supabase → Edge Functions → Secrets):
+   - `UAZAPI_BASE_URL` — endereço HTTPS do servidor da sua conta UAZAPI, sem barra final.
+   - `UAZAPI_TOKEN` — token da **instância** (não o admintoken). Valida o webhook e envia as respostas.
+   - `WHATSAPP_WEBHOOK_SECRET` — opcional (`openssl rand -hex 32`); veja "Segurança".
    - `OPENAI_API_KEY` — só se for ligar áudio.
 4. **Publicar a função:** `npx supabase@latest functions deploy whatsapp-webhook --no-verify-jwt`
-5. **Z-API:** em *Webhooks → Ao receber*, colocar
-   `https://biipfchogxyzenyebtby.supabase.co/functions/v1/whatsapp-webhook?token=<WHATSAPP_WEBHOOK_SECRET>`.
-   Deixe desmarcado o envio de mensagens enviadas por você.
+   (ou pelo editor do painel, colando `index.ts` e `_shared/whatsapp-core.ts`; desmarque "Verify JWT").
+5. **UAZAPI:** configurar o webhook da instância (`POST /webhook`, header `token`):
+   `{"enabled": true, "url": "https://biipfchogxyzenyebtby.supabase.co/functions/v1/whatsapp-webhook", "events": ["messages"], "excludeMessages": ["wasSentByApi", "fromMeYes"]}`.
+   `wasSentByApi` evita laço com as nossas respostas; `fromMeYes` ignora o que você digita no celular do número.
 6. **Front:** criar o secret `VITE_WHATSAPP_NUMERO` no GitHub (Settings → Secrets → Actions) com o número da Arsen
    (só dígitos, ex.: `5511999999999`) e mesclar o PR.
 
@@ -80,5 +82,6 @@ from pg_proc where proname like 'whatsapp_%' order by 1;
 5. Foto de um cupom → confira o total lido → `não` → nada gravado.
 6. De outro número não vinculado: só um aviso por dia.
 
-**Antes de ligar:** confirme o formato do payload real da Z-API. O parser segue a documentação (`ReceivedCallback`,
-`text.message`, `image.imageUrl`, `audio.audioUrl`), mas não foi testado contra uma mensagem real.
+**Antes de ligar:** confirme o formato do payload real da UAZAPI. O parser segue docs.uazapi.com (`EventType`, `message.chatid`,
+`message.messageid`, `message.messageType`, `message.text`), mas só texto tem exemplo oficial; foto e áudio e o `id` aceito
+por `/message/download` (a função tenta `messageid` e depois `id`) precisam ser vistos numa mensagem real.

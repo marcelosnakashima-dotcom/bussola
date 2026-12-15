@@ -1,19 +1,23 @@
 // supabase/functions/whatsapp-webhook/index.ts
-// Recebe mensagens do WhatsApp (Z-API, evento "Ao receber") e registra gastos/receitas
+// Recebe mensagens do WhatsApp (UAZAPI, evento "messages") e registra gastos/receitas
 // SEMPRE com confirmação: interpreta → mostra o que entendeu → grava só depois do "sim".
 //
-// Deploy (a Z-API não envia JWT; a autenticação é o segredo na URL):
+// Deploy (a UAZAPI não envia JWT):
 //   supabase functions deploy whatsapp-webhook --no-verify-jwt
-// URL a configurar na Z-API:
-//   https://<projeto>.supabase.co/functions/v1/whatsapp-webhook?token=<WHATSAPP_WEBHOOK_SECRET>
+// URL a configurar na UAZAPI (POST /webhook, events ["messages"], excludeMessages ["wasSentByApi","fromMeYes"]):
+//   https://<projeto>.supabase.co/functions/v1/whatsapp-webhook
+//
+// Autenticação: a UAZAPI não permite cabeçalho nem segredo próprio; ela envia o token da instância
+// no campo `token` da raiz do payload. Comparamos com UAZAPI_TOKEN em tempo constante.
+// Opcional (defesa em profundidade): se WHATSAPP_WEBHOOK_SECRET existir, a URL também precisa
+// terminar em ?token=<segredo> (use só se a UAZAPI preservar a query string na URL cadastrada).
 //
 // Secrets:
-//   WHATSAPP_WEBHOOK_SECRET  obrigatório (aleatório, 32+ caracteres)
-//   ZAPI_INSTANCE_ID, ZAPI_TOKEN, ZAPI_CLIENT_TOKEN  obrigatórios para responder
-//   ZAPI_MEDIA_HOSTS         hosts de onde a Z-API serve mídia (ex.: "backblazeb2.com,z-api.io");
-//                            vazio = foto e áudio desligados
-//   ANTHROPIC_API_KEY        já existe (categoria quando a palavra-chave não basta; leitura de foto)
-//   OPENAI_API_KEY           opcional; sem ela o áudio fica desligado (transcrição na OpenAI)
+//   UAZAPI_BASE_URL     obrigatório: endereço HTTPS do servidor da sua conta UAZAPI (sem barra final)
+//   UAZAPI_TOKEN        obrigatório: token da INSTÂNCIA (valida o webhook e envia as respostas)
+//   WHATSAPP_WEBHOOK_SECRET  opcional (32+ caracteres), ver acima
+//   ANTHROPIC_API_KEY   já existe (categoria quando a palavra-chave não basta; leitura de foto)
+//   OPENAI_API_KEY      opcional; sem ela o áudio fica desligado (transcrição na OpenAI)
 //
 // Privacidade: o conteúdo das mensagens não é gravado nem registrado em log.
 
@@ -46,15 +50,19 @@ const log = (evento: string, extra: Record<string, unknown> = {}) =>
 const hojeSP = () =>
   new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
 
-// ─── Envio pela Z-API (sempre em resposta a uma mensagem recebida) ───────────
+// ─── UAZAPI: servidor e token vêm só de configuração nossa ──────────────────
+const baseUrl = () => core.normalizeBaseUrl(env("UAZAPI_BASE_URL"));
+const uazConfigurada = () => !!baseUrl() && env("UAZAPI_TOKEN").length > 0;
+
+// Envio (sempre em resposta a uma mensagem recebida)
 async function reply(phone: string, message: string) {
-  const id = env("ZAPI_INSTANCE_ID"), token = env("ZAPI_TOKEN"), clientToken = env("ZAPI_CLIENT_TOKEN");
-  if (!id || !token || !clientToken) { log("resposta_nao_configurada"); return; }
+  const base = baseUrl(), token = env("UAZAPI_TOKEN");
+  if (!base || !token) { log("resposta_nao_configurada"); return; }
   try {
-    const r = await fetch(`https://api.z-api.io/instances/${id}/token/${token}/send-text`, {
+    const r = await fetch(`${base}/send/text`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Client-Token": clientToken },
-      body: JSON.stringify({ phone, message }),
+      headers: { "Content-Type": "application/json", token },
+      body: JSON.stringify({ number: phone, text: message }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!r.ok) log("resposta_falhou", { status: r.status, phone: mask(phone) });
@@ -63,30 +71,46 @@ async function reply(phone: string, message: string) {
   }
 }
 
-// ─── Mídia: host permitido, sem redirecionamento, tipo e tamanho limitados ────
-async function fetchMedia(url: string, maxBytes: number, tipos: Set<string>, mimeHint: string | null) {
-  const hosts = env("ZAPI_MEDIA_HOSTS").split(",").map((h) => h.trim()).filter(Boolean);
-  if (!core.isAllowedMediaUrl(url, hosts)) throw new Error("midia_host_nao_permitido");
-  const r = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
-  if (!r.ok || !r.body) throw new Error(`midia_http_${r.status}`);
-  const mime = (r.headers.get("content-type") ?? mimeHint ?? "").split(";")[0].trim().toLowerCase();
-  if (!tipos.has(mime)) throw new Error("midia_tipo_nao_permitido");
-  const declared = Number(r.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new Error("midia_grande_demais");
-  const reader = r.body.getReader();
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) { await reader.cancel(); throw new Error("midia_grande_demais"); }
-    parts.push(value);
+// Mídia: a própria UAZAPI devolve o arquivo em base64. Não seguimos URL de mensagem alguma.
+// Lê a resposta com teto de tamanho (o base64 é ~4/3 do arquivo) e valida tipo e tamanho.
+async function fetchMedia(ids: string[], maxBytes: number, tipos: Set<string>) {
+  const base = baseUrl(), token = env("UAZAPI_TOKEN");
+  if (!base || !token) throw new Error("midia_nao_configurada");
+  const teto = Math.ceil((maxBytes * 4) / 3) + 64 * 1024;
+  for (const id of ids) {
+    const r = await fetch(`${base}/message/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", token },
+      body: JSON.stringify({ id, return_base64: true, generate_mp3: true }),
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (r.status === 404 || r.status === 400) { await r.body?.cancel(); continue; } // tenta o próximo id
+    if (!r.ok || !r.body) throw new Error(`midia_http_${r.status}`);
+    if (Number(r.headers.get("content-length") ?? 0) > teto) throw new Error("midia_grande_demais");
+    const reader = r.body.getReader();
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > teto) { await reader.cancel(); throw new Error("midia_grande_demais"); }
+      parts.push(value);
+    }
+    const todo = new Uint8Array(new ArrayBuffer(total));
+    let off = 0;
+    for (const p of parts) { todo.set(p, off); off += p.byteLength; }
+    const texto = new TextDecoder().decode(todo);
+    let j: Record<string, unknown>;
+    try { j = JSON.parse(texto); } catch { throw new Error("midia_resposta_invalida"); }
+    const mime = String(j.mimetype ?? "").split(";")[0].trim().toLowerCase();
+    if (!tipos.has(mime)) throw new Error("midia_tipo_nao_permitido");
+    const bytes = core.decodeBase64Limited(j.base64Data, maxBytes);
+    if (!bytes) throw new Error("midia_grande_demais");
+    return { bytes, mime };
   }
-  const bytes = new Uint8Array(new ArrayBuffer(total));
-  let off = 0;
-  for (const p of parts) { bytes.set(p, off); off += p.byteLength; }
-  return { bytes, mime };
+  throw new Error("midia_nao_encontrada");
 }
 
 const toBase64 = (bytes: Uint8Array) => {
@@ -211,7 +235,7 @@ async function handle(msg: Exclude<core.Inbound, { skip: string }>, ctx: { vincu
   const phone = core.normalizeBrPhone(msg.phone);
   if (!phone) { log("telefone_nao_suportado", { id: msg.messageId }); return; }
 
-  // Idempotência: a Z-API pode reenviar o mesmo evento
+  // Idempotência: a UAZAPI pode reenviar o mesmo evento
   const { data: row, error: insErr } = await db.from("whatsapp_mensagens")
     .insert({ provider_message_id: msg.messageId, phone, kind: msg.kind }).select("id").maybeSingle();
   if (insErr) {
@@ -286,7 +310,7 @@ async function handle(msg: Exclude<core.Inbound, { skip: string }>, ctx: { vincu
   }
 
   if (msg.kind === "audio") {
-    if (!env("OPENAI_API_KEY") || !env("ZAPI_MEDIA_HOSTS")) {
+    if (!env("OPENAI_API_KEY") || !uazConfigurada()) {
       await marcar("audio_desligado");
       return reply(msg.phone, "Por enquanto, envie o gasto por texto ou foto. Exemplo: _mercado 85,90_.");
     }
@@ -294,7 +318,7 @@ async function handle(msg: Exclude<core.Inbound, { skip: string }>, ctx: { vincu
       await marcar("audio_longo");
       return reply(msg.phone, "Áudio longo demais. Mande um áudio de até 1 minuto ou escreva o gasto.");
     }
-    const { bytes, mime } = await fetchMedia(msg.mediaUrl!, core.MAX_AUDIO_BYTES, core.AUDIO_TYPES, msg.mimeType);
+    const { bytes, mime } = await fetchMedia(msg.mediaIds, core.MAX_AUDIO_BYTES, core.AUDIO_TYPES);
     const texto = await transcrever(bytes, mime);
     if (!texto) { await marcar("audio_vazio"); return reply(msg.phone, core.MSG_NAO_ENTENDI); }
     await propor(link, msg.phone, texto, "audio", `Entendi: "${texto}"\n\n`);
@@ -308,11 +332,11 @@ async function handle(msg: Exclude<core.Inbound, { skip: string }>, ctx: { vincu
     await marcar("proposto");
     return;
   }
-  if (!env("ZAPI_MEDIA_HOSTS") || !anthropic) {
+  if (!uazConfigurada() || !anthropic) {
     await marcar("foto_desligada");
     return reply(msg.phone, "Por enquanto, envie o gasto por texto. Exemplo: _mercado 85,90_.");
   }
-  const { bytes, mime } = await fetchMedia(msg.mediaUrl!, core.MAX_IMAGE_BYTES, core.IMAGE_TYPES, msg.mimeType);
+  const { bytes, mime } = await fetchMedia(msg.mediaIds, core.MAX_IMAGE_BYTES, core.IMAGE_TYPES);
   const hoje = hojeSP();
   const d = await lerCupom(bytes, mime, hoje);
   if (!d || core.validateDraft(d, hoje).length) {
@@ -327,18 +351,33 @@ async function handle(msg: Exclude<core.Inbound, { skip: string }>, ctx: { vincu
 Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
 
-  const secret = env("WHATSAPP_WEBHOOK_SECRET");
-  const given = req.headers.get("x-webhook-token") ?? new URL(req.url).searchParams.get("token") ?? "";
-  if (secret.length < 32 || !core.safeEqual(given, secret)) return json({ error: "unauthorized" }, 401);
+  const esperado = env("UAZAPI_TOKEN");
+  if (esperado.length < 16) return json({ error: "unauthorized" }, 401); // sem token configurado, nada passa
+
+  // Segredo opcional na URL (só se configurado)
+  const segredoUrl = env("WHATSAPP_WEBHOOK_SECRET");
+  if (segredoUrl) {
+    const dado = req.headers.get("x-webhook-token") ?? new URL(req.url).searchParams.get("token") ?? "";
+    if (segredoUrl.length < 32 || !core.safeEqual(dado, segredoUrl)) return json({ error: "unauthorized" }, 401);
+  }
 
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return json({ error: "too_large" }, 413);
   let body: unknown;
-  try { body = await req.json(); } catch { return json({ ignored: "json_invalido" }); }
+  try {
+    const bruto = await req.text();
+    if (bruto.length > MAX_BODY) return json({ error: "too_large" }, 413);
+    body = JSON.parse(bruto);
+  } catch { return json({ ignored: "json_invalido" }); }
 
-  const msg = core.parseZapiPayload(body);
-  if (msg.skip !== undefined) return json({ ignored: msg.skip });
-  const instancia = env("ZAPI_INSTANCE_ID");
-  if (instancia && msg.instanceId && msg.instanceId !== instancia) return json({ ignored: "instancia" });
+  // O token da instância vem na raiz do payload; sem ele igual ao nosso, é de outra origem
+  const recebido = typeof (body as Record<string, unknown>)?.token === "string" ? (body as { token: string }).token : "";
+  if (!core.safeEqual(recebido, esperado)) return json({ error: "unauthorized" }, 401);
+
+  const msg = core.parseUazapiPayload(body);
+  if (msg.skip !== undefined) {
+    log("ignorado", { motivo: msg.skip, ...core.payloadShape(body) }); // só estrutura, nunca conteúdo
+    return json({ ignored: msg.skip });
+  }
 
   const ctx = { vinculado: false };
   try {
@@ -353,6 +392,6 @@ Deno.serve(async (req) => {
         : core.MSG_ERRO);
     }
   }
-  // 200 mesmo com erro de processamento: evita a Z-API reenviar em loop (a idempotência já protege)
+  // 200 mesmo com erro de processamento: evita reenvio em loop (a idempotência já protege)
   return json({ ok: true });
 });

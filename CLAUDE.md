@@ -106,7 +106,7 @@ Tela `/#/plano` (`src/pages/PlanoPage.tsx`, motor em `src/lib/planoForecast.ts`,
 
 ## Gastos pelo WhatsApp
 
-Z-API → Edge Function `whatsapp-webhook` (regras puras em `supabase/functions/_shared/whatsapp-core.ts`, testadas) → rascunho → grava só após "sim", com `origem = 'whatsapp'` no household do vínculo. Vínculo do número por código gerado no Perfil (`src/components/WhatsAppCard.tsx`). Segurança, secrets e ordem de publicação em `docs/WHATSAPP_GASTOS.md`. A migration `20261120120000_whatsapp_gastos.sql` **não foi aplicada**.
+UAZAPI → Edge Function `whatsapp-webhook` (regras puras em `supabase/functions/_shared/whatsapp-core.ts`, testadas) → rascunho → grava só após "sim", com `origem = 'whatsapp'` no household do vínculo. Vínculo do número por código gerado no Perfil (`src/components/WhatsAppCard.tsx`). Segurança, secrets e ordem de publicação em `docs/WHATSAPP_GASTOS.md`. A migration `20261120120000_whatsapp_gastos.sql` **não foi aplicada**.
 
 ## Repaginada visual (branch `feat/redesign`)
 
